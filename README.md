@@ -1,143 +1,160 @@
-# Atari DQN: End-to-End Reinforcement Learning System
+# Atari DQN for Pong
 
-![CI](https://github.com/AkhileshMalthi/Atari-DQN/actions/workflows/ci.yml/badge.svg)
+A Deep Q-Network (DQN) written in PyTorch that learns to play `ALE/Pong-v5` from screen pixels. The repository holds the training code, a trained checkpoint, an evaluation script and a FastAPI service that returns an action for a game state.
 
-This repository contains a production-grade Reinforcement Learning (RL) system for training and deploying an AI agent capable of playing Atari games, specifically optimized for `ALE/Pong-v5`. The project implements a Deep Q-Network (DQN) from scratch and wraps it in a robust MLOps pipeline using Docker and FastAPI.
+<img src="assets/demo.gif" alt="Recorded game of Pong: the agent's green paddle on the right leads the built-in opponent 20 to 11 near the end" width="320">
 
-## Demo
+## What it does
 
-| | | | |
-|:---:|:---:|:---:|:---:|
-| ![](assets/episode_11.gif) | ![](assets/episode_24.gif) | ![](assets/episode_33.gif) | ![](assets/episode_34.gif) |
-| ![](assets/episode_68.gif) | ![](assets/episode_84.gif) | ![](assets/episode_88.gif) | ![](assets/episode_95.gif) |
+- Trains a DQN agent on stacked 84x84 grayscale frames.
+- Logs training metrics to MLflow and saves checkpoints that training can resume from.
+- Evaluates a saved model with no random actions, and can record videos.
+- Serves a model over HTTP with `/predict` and `/health`.
+- Includes notebooks for training on [Kaggle](notebooks/train_on_kaggle.ipynb) and [Colab](notebooks/train_on_colab.ipynb).
 
-*The trained DQN agent playing Atari Pong across multiple episodes.*
+This is the basic DQN with a replay buffer and a target network. It does not include Double DQN, dueling networks, prioritized replay or n-step returns.
 
-## Quick Start
+## How it works
 
-The project is orchestrated via `submission.yml` to ensure total reproducibility.
+One training step:
 
-### Prerequisites
+1. The agent picks a random action with probability epsilon, otherwise the action with the highest predicted value.
+2. The environment wrapper repeats that action for 4 environment steps and adds up the rewards.
+3. It takes the pixel-wise maximum of the last two observations, converts it to grayscale and resizes it to 84x84.
+4. The last 4 processed frames are stacked into a `(4, 84, 84)` state.
+5. The transition goes into the replay buffer.
+6. The agent samples 32 transitions and updates the network once.
+7. Every 10,000 steps, the weights are copied to the target network.
 
-- Docker installed with GPU support (optional but recommended)
-- Python 3.10+ with `uv` package manager (for local development)
+The network has three convolution layers (32, 64 and 64 filters) with ReLU, then a 512-unit layer and one output per action.
 
-### Using Docker Compose (Simplest)
+| Setting | Value in `src/` |
+| --- | --- |
+| Replay buffer | 100,000 transitions, uniform sampling |
+| Optimizer | Adam, learning rate 1e-4 |
+| Discount (gamma) | 0.99 |
+| Epsilon | 1.0 to 0.01, linear over about 1,000,000 steps |
+| Loss | Huber (smooth L1) |
+| Step limit | 10,000,000 |
+| Early stop | 100-episode average reward of 18 |
+
+[METHODOLOGY.md](METHODOLOGY.md) explains these choices in more detail.
+
+## Design decisions
+
+- **Frames are stored as `uint8` in preallocated arrays.** The network scales them to 0–1 on input. This keeps the buffer's memory use fixed.
+- **A separate target network computes the training targets.** The targets then change only every 10,000 steps.
+- **Rewards are clipped to [-1, 1], gradients are clipped to norm 1.0, and the loss is Huber.** Each one limits the size of a single update.
+- **Training and inference have separate Docker images.** The inference image installs CPU-only PyTorch and copies only `model.py` and `app.py` from the source.
+
+## Results
+
+The saved output of the [Kaggle notebook](notebooks/train_on_kaggle.ipynb) shows a run that resumed from a 5,000,000-step checkpoint and stopped at 8,000,000 steps. Pong rewards range from -21 to +21.
+
+| Measure | Value |
+| --- | --- |
+| 100-episode average reward at the end | 11.1 |
+| Highest logged average in that run | 11.6 |
+| Time for steps 5M to 8M (Tesla T4) | 7.7 hours |
+
+- These are training scores, with epsilon at 0.01. The repository has no saved output from `evaluate.py`.
+- The run did not reach the early-stop target of 18.
+- The notebook output does not cover the first 5,000,000 steps.
+
+The committed `final_model.pth` records step 8,000,000, which matches the end of that run.
+
+More recorded games: [11](assets/episode_11.gif), [24](assets/episode_24.gif), [33](assets/episode_33.gif), [34](assets/episode_34.gif), [68](assets/episode_68.gif), [84](assets/episode_84.gif), [88](assets/episode_88.gif), [95](assets/episode_95.gif). In the last frame of each, the agent leads with 20 points and the opponent has 4 to 6. The scores are similar across files, so the numbers in the names do not show training progress.
+
+## Run it locally
+
+You need [Git LFS](https://git-lfs.com/) to download the model file.
 
 ```bash
-# Start the inference API
-docker compose up api
-
-# Run training (requires GPU)
-docker compose up train
-
-# Run evaluation
-docker compose up evaluate
+git clone https://github.com/AkhileshMalthi/Atari-DQN.git
+cd Atari-DQN
+git lfs pull
 ```
 
-### Using Docker (Manual)
+### Inference API with Docker
 
-1. **Build the environments:**
 ```bash
-docker build -t atari-dqn-train -f Dockerfile.train .
-docker build -t atari-dqn-api -f Dockerfile.inference .
+docker compose up --build api
 ```
 
-2. **Train the agent:**
-```bash
-docker run --gpus all -v $(pwd):/app/output atari-dqn-train python train.py
+The API listens on `http://localhost:8000`. Check it at `/health`, or open `/docs` for the request schema.
+
+`POST /predict` takes `{"state": ...}`, a nested list of shape `(4, 84, 84)` with values from 0 to 255. It returns `{"action": <number>}`. This script sends a blank state:
+
+```python
+import json
+import urllib.request
+
+state = [[[0] * 84 for _ in range(84)] for _ in range(4)]
+request = urllib.request.Request(
+    "http://localhost:8000/predict",
+    data=json.dumps({"state": state}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+print(urllib.request.urlopen(request).read().decode())
 ```
 
-3. **Evaluate performance:**
-```bash
-docker run -v $(pwd):/app/output atari-dqn-train python evaluate.py --episodes 100
-```
+The service reads two optional environment variables: `MODEL_PATH` (default `final_model.pth`) and `ACTION_DIM` (default `6`).
 
-4. **Start the API:**
-```bash
-docker run -p 8000:8000 atari-dqn-api
-```
+### Evaluate and train without Docker
 
-### Local Development
+You need Python 3.10 or newer and [uv](https://docs.astral.sh/uv/).
 
-1. **Setup environment:**
 ```bash
-pip install uv
 uv sync
-```
-
-2. **Train locally:**
-```bash
+uv run python src/evaluate.py --episodes 100
+uv run python src/evaluate.py --episodes 1 --record True
 uv run python src/train.py
 ```
 
-3. **Evaluate:**
+- Evaluation writes the average to `eval_results.txt`. Recorded videos go to `videos/`.
+- Training uses a GPU if PyTorch finds one. The full replay buffer needs about 5.6 GB of RAM.
+- Checkpoints go to `checkpoints/` every 50,000 steps. To continue from one, add `--resume checkpoints/checkpoint_<step>.pth`.
+- If a local training run reaches the early-stop target, it overwrites `final_model.pth`.
+
+### Evaluate and train with Docker
+
 ```bash
-uv run python src/evaluate.py --episodes 100
+docker compose up --build evaluate
+docker compose up --build train
 ```
 
-4. **Generate video:**
+The `train` service requires an NVIDIA GPU that Docker can access.
+
+With Docker, `evaluate` prints the score, but `eval_results.txt` stays inside the container. `train` saves to `./checkpoints` on your machine. A `final_model.pth` written to the container's working folder is not copied out.
+
+### Tests
+
 ```bash
-uv run python src/evaluate.py --record True
+uv run pytest tests/ -v
+uv run ruff check src/
 ```
 
-## System Architecture
+GitHub Actions runs both, and builds the two Docker images.
 
-The system is built on three pillars:
+## Project structure
 
-### 1. Data Pipeline (`atari_env_wrapper.py`)
-
-Utilizes a chain of Gymnasium wrappers to transform raw pixels into a state representation:
-
-- **Frame Skipping:** Skips 4 frames and takes the max-pool of the last 2 to eliminate flickering.
-- **Preprocessing:** Converts RGB frames to grayscale and resizes them to 84x84.
-- **Frame Stacking:** Concatenates 4 consecutive frames to provide the agent with temporal information (velocity).
-
-### 2. DQN Implementation (`agent.py`, `model.py`, `memory.py`)
-
-- **Architecture:** A Nature DQN CNN with 3 convolutional layers and 2 dense layers.
-- **Stability:** Implements a Target Network, Huber Loss, and Reward Clipping for stable learning.
-- **Memory:** A high-performance Experience Replay Buffer using pre-allocated NumPy arrays for O(1) sampling efficiency.
-
-### 3. MLOps & Deployment (`app.py`, `Dockerfile`)
-
-- **Experiment Tracking:** Integrates MLflow to log rewards, loss, and epsilon decay.
-- **API Service:** A FastAPI-based REST service with a `/predict` endpoint for real-time inference.
-- **Containerization:** Separate Docker builds for training and slim inference images.
-
-## API Usage
-
-Start the inference server:
-```bash
-docker run -p 8000:8000 atari-dqn-api
+```text
+src/          environment wrapper, model, agent, replay buffer, training, evaluation, API
+tests/        pytest tests
+notebooks/    Kaggle and Colab training notebooks
+assets/       recorded games
+.github/      CI workflow
 ```
 
-Make a prediction:
-```bash
-curl -X POST "http://localhost:8000/predict" \
-  -H "Content-Type: application/json" \
-  -d '{"state": <4x84x84 array>}'
-```
+## Limits
 
-Response:
-```json
-{"action": 2}
-```
-
-## Tech Stack
-
-| Component | Technology |
-|-----------|------------|
-| RL Framework | Gymnasium |
-| Deep Learning | PyTorch |
-| API | FastAPI & Uvicorn |
-| Infrastructure | Docker, MLflow |
-| Language | Python 3.10+ |
-
-## Documentation
-
-- `METHODOLOGY.md`: Detailed breakdown of hyperparameter choices and training analysis.
+- `ALE/Pong-v5` already skips 4 frames per step, and the wrapper repeats each action for 4 steps. One agent action therefore lasts 16 game frames.
+- The notebooks contain their own copy of the code and resize frames with a different method than `src/`. The committed model appears to come from the Kaggle run, so `evaluate.py` may give it slightly different frames than it trained on.
+- Checkpoints do not include the replay buffer, so a resumed run starts with an empty one.
+- `evaluate.py` reads only `final_model.pth`. To evaluate a checkpoint, copy it to that name.
+- The inference image does not contain the model. Start it with `docker compose`, which mounts the file. Without it, `/predict` answers from untrained weights.
+- The API has no authentication.
 
 ## License
 
-MIT License
+[MIT](LICENSE)
